@@ -103,17 +103,27 @@ async function probe(file) {
 }
 
 let encoderCache = null;
+/**
+ * Comprueba qué puede hacer la gráfica de verdad (no basta con que FFmpeg traiga NVENC):
+ * cada prueba codifica un instante con los mismos ajustes que se usarán al exportar.
+ * Las gráficas antiguas (GTX 10xx, Pascal) codifican H.265 pero sin fotogramas B; si se piden,
+ * FFmpeg falla con «No capable devices found».
+ * Las pruebas van una tras otra para no abrir varias sesiones de NVENC a la vez.
+ */
 async function detectEncoders() {
   if (encoderCache) return encoderCache;
-  const test = async (enc) => {
+  const test = async (enc, extra = []) => {
     const { code } = await run(FFMPEG, [
-      '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=1280x720:d=0.2',
-      '-c:v', enc, '-f', 'null', '-'
+      '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=1920x1080:r=30:d=0.5',
+      '-pix_fmt', 'yuv420p', '-c:v', enc, ...extra, '-f', 'null', '-'
     ]).done;
     return code === 0;
   };
-  const [h264, hevc] = await Promise.all([test('h264_nvenc'), test('hevc_nvenc')]);
-  encoderCache = { h264Nvenc: h264, hevcNvenc: hevc, ffmpeg: FFMPEG };
+  const hq = ['-preset', 'p6', '-tune', 'hq', '-rc', 'vbr', '-cq', '22', '-b:v', '0'];
+  const h264 = await test('h264_nvenc', hq);
+  const hevc = await test('hevc_nvenc', [...hq, '-bf', '0']);
+  const hevcBframes = hevc ? await test('hevc_nvenc', [...hq, '-bf', '3']) : false;
+  encoderCache = { h264Nvenc: h264, hevcNvenc: hevc, hevcBframes, ffmpeg: FFMPEG };
   return encoderCache;
 }
 
@@ -236,17 +246,23 @@ function cleanPartials(dir) {
   } catch {}
 }
 
+/** ¿El fallo es de NVENC (la gráfica no puede con esos ajustes o no está disponible)? */
+function isNvencError(stderr) {
+  return /nvenc|No capable devices|OpenEncodeSession|cuda|nvcuda|hwaccel/i.test(stderr || '');
+}
+const CPU_ENC = { h264Nvenc: false, hevcNvenc: false, hevcBframes: false };
+
 function encoderArgs(codec, quality, enc) {
   if (quality === 'inter') {
     // piezas intermedias (se vuelven a codificar al poner los datos): calidad muy alta
-    if (codec === 'hevc' && enc.hevcNvenc) return { gpu: true, args: ['-c:v', 'hevc_nvenc', '-preset', 'p5', '-rc', 'vbr', '-cq', '14', '-b:v', '0', '-tag:v', 'hvc1'] };
+    if (codec === 'hevc' && enc.hevcNvenc) return { gpu: true, args: ['-c:v', 'hevc_nvenc', '-preset', 'p5', '-rc', 'vbr', '-cq', '14', '-b:v', '0', '-bf', '0', '-tag:v', 'hvc1'] };
     if (enc.h264Nvenc) return { gpu: true, args: ['-c:v', 'h264_nvenc', '-preset', 'p5', '-rc', 'vbr', '-cq', '13', '-b:v', '0', '-profile:v', 'high'] };
     return { gpu: false, args: ['-c:v', 'libx264', '-preset', 'fast', '-crf', '12'] };
   }
   const hq = quality === 'max';
   if (codec === 'hevc') {
     if (enc.hevcNvenc)
-      return { gpu: true, args: ['-c:v', 'hevc_nvenc', '-preset', 'p6', '-tune', 'hq', '-rc', 'vbr', '-cq', hq ? '18' : '22', '-b:v', '0', '-bf', '3', '-tag:v', 'hvc1'] };
+      return { gpu: true, args: ['-c:v', 'hevc_nvenc', '-preset', 'p6', '-tune', 'hq', '-rc', 'vbr', '-cq', hq ? '18' : '22', '-b:v', '0', '-bf', enc.hevcBframes ? '3' : '0', '-tag:v', 'hvc1'] };
     return { gpu: false, args: ['-c:v', 'libx265', '-preset', 'medium', '-crf', hq ? '18' : '22', '-tag:v', 'hvc1'] };
   }
   if (enc.h264Nvenc)
@@ -266,8 +282,9 @@ function runExport(job, enc, tmpDir, onProgress) {
   const W = job.width, H = job.height, fps = job.fps || 30;
   const ov = job.overlay && job.overlay.items && job.overlay.items.length ? job.overlay : null;
   const songs = job.music && Array.isArray(job.music.songs) ? job.music.songs.filter((x) => x.end - x.start > 0.1) : [];
-  const final = encoderArgs(job.codec, job.quality, enc);
-  const piece = ov ? encoderArgs(job.codec, 'inter', enc) : final;
+  let final = encoderArgs(job.codec, job.quality, enc);
+  let piece = ov ? encoderArgs(job.codec, 'inter', enc) : final;
+  let useHw = !!enc.h264Nvenc; // decodificar con la gráfica
   const durs = job.segments.map((s) => Math.max(0.05, s.out - s.in));
   const total = durs.reduce((a, b) => a + b, 0);
   const workDir = path.join(path.dirname(job.output), `.${path.basename(job.output)}.piezas`);
@@ -338,7 +355,7 @@ function runExport(job, enc, tmpDir, onProgress) {
             `[0:v:0]setpts=PTS-STARTPTS,${vf}[v];` +
             `[${s.hasAudio ? '0:a:0' : '1:a:0'}]asetpts=PTS-STARTPTS,${aChain},apad,atrim=0:${len.toFixed(3)}${af}[a]`;
           args = [
-            ...(enc.h264Nvenc ? ['-hwaccel', 'cuda'] : []),
+            ...(useHw ? ['-hwaccel', 'cuda'] : []),
             '-ss', st.start.toFixed(3), '-t', len.toFixed(3), '-i', s.path,
             ...audioIn,
             '-filter_complex', fc, '-map', '[v]', '-map', '[a]', '-t', len.toFixed(3)
@@ -353,8 +370,8 @@ function runExport(job, enc, tmpDir, onProgress) {
           const missB = Math.max(0, -bWant);
           const bStart = Math.max(0, bWant);
           const ins = [
-            ...(enc.h264Nvenc ? ['-hwaccel', 'cuda'] : []), '-ss', aStart.toFixed(3), '-t', d.toFixed(3), '-i', A.path,
-            ...(enc.h264Nvenc ? ['-hwaccel', 'cuda'] : []), '-ss', bStart.toFixed(3), '-t', (d - missB).toFixed(3), '-i', B.path
+            ...(useHw ? ['-hwaccel', 'cuda'] : []), '-ss', aStart.toFixed(3), '-t', d.toFixed(3), '-i', A.path,
+            ...(useHw ? ['-hwaccel', 'cuda'] : []), '-ss', bStart.toFixed(3), '-t', (d - missB).toFixed(3), '-i', B.path
           ];
           let next = 2;
           const aIdx = A.hasAudio ? '0:a:0' : (ins.push('-f', 'lavfi', '-t', d.toFixed(3), '-i', 'anullsrc=r=48000:cl=stereo'), `${next++}:a:0`);
@@ -369,11 +386,26 @@ function runExport(job, enc, tmpDir, onProgress) {
           ].join(';');
           args = [...ins, '-filter_complex', fc, '-map', '[v]', '-map', '[a]', '-t', d.toFixed(3)];
         }
-        args = ['-y', '-hide_banner', '-nostats', '-loglevel', 'error', '-progress', 'pipe:1', ...args, ...piece.args, '-c:a', 'pcm_s16le', out];
-        const r = await runStep(args, (t) => report(((acc + Math.min(t, st.len)) / work) * (1 - w2)));
-        r.proc.stdin.end();
-        const res = await r.done;
+        const runPiece = async () => {
+          const a = ['-y', '-hide_banner', '-nostats', '-loglevel', 'error', '-progress', 'pipe:1', ...args, ...piece.args, '-c:a', 'pcm_s16le', out];
+          const r = await runStep(a, (t) => report(((acc + Math.min(t, st.len)) / work) * (1 - w2)));
+          r.proc.stdin.end();
+          return r.done;
+        };
+        let res = await runPiece();
         if (cancelled) throw new Error('Exportación cancelada');
+        if (res.code !== 0 && (piece.gpu || useHw) && isNvencError(res.stderr)) {
+          // La gráfica no ha podido: se rehacen todas las piezas con el procesador
+          // (para unirlas tienen que estar todas en el mismo formato).
+          piece = encoderArgs(job.codec, ov ? 'inter' : job.quality, CPU_ENC);
+          if (!ov) final = piece;
+          useHw = false;
+          for (const p of parts) fs.rmSync(p, { force: true });
+          parts.length = 0;
+          acc = 0;
+          si = -1;
+          continue;
+        }
         if (res.code !== 0)
           throw new Error((st.kind === 'body' ? `FFmpeg falló en el momento ${st.k + 1} de ${n}: ` : `FFmpeg falló en la transición ${st.k + 1}: `) + res.stderr.slice(-1000));
         parts.push(out);
@@ -453,7 +485,11 @@ function runExport(job, enc, tmpDir, onProgress) {
       if (!ov) r.proc.stdin.end();
       const res = await r.done;
       if (cancelled) throw new Error('Exportación cancelada');
-      if (res.code !== 0) throw new Error('FFmpeg falló al unir: ' + res.stderr.slice(-1200));
+      if (res.code !== 0)
+        throw new Error(
+          (isNvencError(res.stderr) ? 'La gráfica NVIDIA no admite estos ajustes de exportación. Prueba a exportar en H.264. ' : '') +
+            'FFmpeg falló al unir: ' + res.stderr.slice(-1200)
+        );
       return { output: job.output, gpu: final.gpu, seconds: (Date.now() - started) / 1000 };
     } catch (e) {
       fs.rmSync(job.output, { force: true });
@@ -466,7 +502,7 @@ function runExport(job, enc, tmpDir, onProgress) {
 
   return {
     get proc() { return current; },
-    gpu: final.gpu,
+    get gpu() { return final.gpu; },
     done,
     cancel() { cancelled = true; if (current) current.kill(); },
     /** Fotogramas de los datos: esperan a que empiece la unión (paso 2). */

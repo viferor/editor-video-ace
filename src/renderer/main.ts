@@ -135,7 +135,9 @@ updateStatus();
 window.api.encoders().then((enc) => {
   store.encoders = enc;
   $('#st-enc').textContent =
-    enc.hevcNvenc || enc.h264Nvenc ? `GPU NVIDIA lista (${[enc.hevcNvenc && 'H.265', enc.h264Nvenc && 'H.264'].filter(Boolean).join(' / ')})` : 'Sin NVENC: se usará la CPU';
+    enc.hevcNvenc || enc.h264Nvenc
+      ? `GPU NVIDIA lista (${[enc.hevcNvenc && (enc.hevcBframes ? 'H.265' : 'H.265 básico'), enc.h264Nvenc && 'H.264'].filter(Boolean).join(' / ')})`
+      : 'Sin NVENC: se usará la CPU';
 });
 
 // --- arrastrar y soltar archivos

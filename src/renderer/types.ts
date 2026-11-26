@@ -61,6 +61,8 @@ export interface Telemetry {
 export interface Encoders {
   h264Nvenc: boolean;
   hevcNvenc: boolean;
+  /** H.265 con fotogramas B (las gráficas GTX 10xx no los admiten). */
+  hevcBframes?: boolean;
   ffmpeg: string;
 }
 
