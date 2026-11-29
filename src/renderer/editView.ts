@@ -48,7 +48,7 @@ export function mountEditView(root: HTMLElement) {
         <button id="tl-trans-btn" title="Transiciones entre momentos">⧉ Transiciones</button>
         <span class="spacer"></span>
         <span id="tl-info" class="muted"></span>
-        <label>Zoom <input type="range" id="tl-zoom" min="0" max="100" value="0"></label>
+        <label>Zoom <input type="range" id="tl-zoom" min="0" max="100" step="any" value="0" title="Zoom (también Ctrl + rueda del ratón sobre la línea de tiempo)"></label>
       </div>
       <div id="tl-scroll" class="tl-scroll">
         <div id="tl-inner" class="tl-inner">
@@ -529,7 +529,32 @@ export function mountEditView(root: HTMLElement) {
   $('#ev-play', root).onclick = toggle;
   video.onclick = toggle;
   $('#ev-start', root).onclick = () => { pause(); showAt(0); scroll.scrollLeft = 0; };
-  zoom.oninput = () => renderTimeline();
+  /** Cambia el zoom sin que la línea de tiempo «salte»: el instante `anchorT` se queda en el mismo
+   *  sitio de la pantalla. Sin ancla, se usa el cabezal si se ve; si no, el centro de lo que se ve. */
+  function applyZoom(value: number, anchorT?: number, anchorX?: number) {
+    const k0 = pps();
+    if (anchorT == null || anchorX == null) {
+      const headX = T * k0 - scroll.scrollLeft;
+      if (headX >= 0 && headX <= scroll.clientWidth) { anchorT = T; anchorX = headX; }
+      else { anchorX = scroll.clientWidth / 2; anchorT = (scroll.scrollLeft + anchorX) / k0; }
+    }
+    zoom.value = String(clamp(value, 0, 100));
+    renderTimeline();
+    scroll.scrollLeft = Math.max(0, anchorT * pps() - anchorX);
+  }
+  zoom.oninput = () => applyZoom(Number(zoom.value));
+  // al soltar el control de zoom se le quita el foco, para que Espacio, S, flechas… sigan funcionando
+  zoom.onchange = () => zoom.blur();
+  zoom.addEventListener('pointerup', () => setTimeout(() => zoom.blur(), 0));
+  // Ctrl + rueda (o pellizco en el panel táctil) sobre la línea de tiempo: zoom donde está el ratón
+  scroll.addEventListener('wheel', (e) => {
+    if (!e.ctrlKey) return;
+    e.preventDefault();
+    const rect = scroll.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const t = (scroll.scrollLeft + x) / pps();
+    applyZoom(Number(zoom.value) - Math.sign(e.deltaY) * Math.min(10, Math.max(2, Math.abs(e.deltaY) / 15)), t, x);
+  }, { passive: false });
   showData.onchange = updateHead;
   new ResizeObserver(() => renderTimeline()).observe(scroll);
 
